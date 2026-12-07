@@ -89,7 +89,7 @@
       </div>
       <div class="row">
         <button data-touch="1700" title="Set clock: -1 (undo)">Long hold 1.7 s</button>
-        <button data-touch="2500" title="Exercise page: hidden game">Secret hold 2.5 s</button>
+        <button data-touch="2500" title="Exercise page: secret arcade (Glide / Dash)">Secret hold 2.5 s</button>
         <button data-touch="4500" title="> 4 s: arm resting, cancelled">Resting arm 4.5 s</button>
       </div>
     </div>
@@ -394,14 +394,14 @@ const EEPROM = {
     const [b, d] = buf(68);
     d.setUint32(0, s.magic >>> 0, true); b[4] = s.goalIndex; b[5] = s.remindIndex; b[6] = s.soundOn; b[7] = s.testCount;
     d.setUint16(8, s.testNumber, true); b[10] = s.dayCount; b[11] = s.dayHead; d.setUint32(12, s.buildId >>> 0, true);
-    d.setUint16(16, s.gameBest, true); d.setUint16(18, s.reserved, true);
+    d.setUint16(16, s.gameBest, true); d.setUint16(18, s.dashBest, true);
     for (let i = 0; i < 12; i++) { d.setUint16(20 + i * 4, s.tests[i].n, true); d.setUint16(22 + i * 4, s.tests[i].ds, true); }
     eeBytes(a, b);
   },
   getSettings(a) {
     const s = { magic: dv.getUint32(a, true), goalIndex: EE[a + 4], remindIndex: EE[a + 5], soundOn: EE[a + 6], testCount: EE[a + 7],
       testNumber: dv.getUint16(a + 8, true), dayCount: EE[a + 10], dayHead: EE[a + 11], buildId: dv.getUint32(a + 12, true),
-      gameBest: dv.getUint16(a + 16, true), reserved: dv.getUint16(a + 18, true), tests: [] };
+      gameBest: dv.getUint16(a + 16, true), dashBest: dv.getUint16(a + 18, true), tests: [] };
     for (let i = 0; i < 12; i++) s.tests.push({ n: dv.getUint16(a + 20 + i * 4, true), ds: dv.getUint16(a + 22 + i * 4, true) });
     return s;
   },
@@ -446,7 +446,7 @@ const Serial = {
   read() { return serialIn.shift(); },
 };
 const input = { touch: false, seat: false };
-let buzzerHigh = false;
+let buzzerHigh = false, toneHz = 0;
 const hw = {
   digitalRead(pin) {
     if (pin === 2) return input.touch ? 1 : 0;          // touch sensor: HIGH = touched
@@ -454,6 +454,8 @@ const hw = {
     return 0;
   },
   digitalWrite(pin, v) { if (pin === 3) { buzzerHigh = !!v; audioSet(buzzerHigh); } },
+  tone(pin, hz) { if (pin === 3) { toneHz = hz; audioTone(hz); } },
+  noTone(pin) { if (pin === 3) { toneHz = 0; audioTone(0); } },
 };
 
 // =====================================================================
@@ -468,7 +470,8 @@ function setCompileTimeToNow() {
 
 function createSketch() {
 const random = n => Math.floor(Math.random() * n);
-const digitalRead = hw.digitalRead, digitalWrite = hw.digitalWrite;
+const digitalRead = hw.digitalRead, digitalWrite = hw.digitalWrite, tone = hw.tone, noTone = hw.noTone;
+const min = Math.min, max = Math.max;
 const __DATE__ = compileDate, __TIME__ = compileTime;
 const PI = Math.PI, LOW = 0, HIGH = 1;
 
@@ -494,8 +497,8 @@ const LONG_HOLD_MS = 1500, SECRET_HOLD_MS = 2000, GAME_BAR_DELAY_MS = 300, HOLD_
 const MAX_TESTS = 12, MAX_DAYS = 90;
 
 const APP_GLANCE = 0, APP_PATTERN = 1, APP_WEEK = 2, APP_TRENDS = 3, APP_EXERCISE = 4, APP_MENU = 5,
-      APP_TEST_RUN = 6, APP_CHECK = 7, APP_BOOT = 8, APP_SETCLOCK = 9, APP_GAME = 10;
-const APP_NAMES = ["Glance", "Pattern", "Week", "Trends", "Exercise", "Menu", "TestRun", "Check", "Boot", "SetClock", "Game"];
+      APP_TEST_RUN = 6, APP_CHECK = 7, APP_BOOT = 8, APP_SETCLOCK = 9, APP_GAME = 10, APP_ARCADE = 11, APP_DASH = 12;
+const APP_NAMES = ["Glance", "Pattern", "Week", "Trends", "Exercise", "Menu", "TestRun", "Check", "Boot", "SetClock", "Game", "Arcade", "Dash"];
 const CAROUSEL = [APP_GLANCE, APP_PATTERN, APP_WEEK, APP_TRENDS, APP_EXERCISE];
 const NUM_CAROUSEL = 5;
 
@@ -565,13 +568,14 @@ function sortU16(v, n) {
 function saveSettings() { EEPROM.putSettings(SETTINGS_ADDR, settings); }
 function setDefaults() {
   settings = { magic: SETTINGS_MAGIC, goalIndex: 3, remindIndex: 2, soundOn: 1, testCount: 0, testNumber: 0, dayCount: 0, dayHead: 0,
-    buildId: 0, gameBest: 0, reserved: 0, tests: Array.from({ length: MAX_TESTS }, () => ({ n: 0, ds: 0 })) };
+    buildId: 0, gameBest: 0, dashBest: 0, tests: Array.from({ length: MAX_TESTS }, () => ({ n: 0, ds: 0 })) };
 }
 function loadSettings() {
   settings = EEPROM.getSettings(SETTINGS_ADDR);
   const bad = settings.magic !== SETTINGS_MAGIC || settings.goalIndex >= NUM_GOALS || settings.remindIndex >= NUM_REMINDS ||
               settings.testCount > MAX_TESTS || settings.dayCount > MAX_DAYS || settings.dayHead >= MAX_DAYS;
   if (!bad && settings.gameBest > 9999) settings.gameBest = 0;
+  if (!bad && settings.dashBest > 100) settings.dashBest = 0;
   if (bad) { setDefaults(); saveSettings(); EEPROM.putU32(CP_ADDR, 0); }
 }
 function dayAddr(i) { return DAYS_ADDR + ((settings.dayHead + i) % MAX_DAYS) * DAY_SIZE; }
@@ -586,17 +590,53 @@ function clearCheckpoint() { EEPROM.putU32(CP_ADDR, 0); }
 // BUZZER (non-blocking)
 let beepsLeft = 0, buzzerOn = false, beepOnMs = 80, beepOffMs = 120, nextBeepChange = 0;
 function beepPattern(count, onMs, offMs) {
-  if (!settings.soundOn) return;
+  if (!settings.soundOn || musicPlaying()) return;
   beepsLeft = count; beepOnMs = onMs; beepOffMs = offMs; buzzerOn = false;
   digitalWrite(BUZZER_PIN, LOW);
   nextBeepChange = millis();
 }
 function serviceBuzzer() {
+  if (musicPlaying()) return;
   if (beepsLeft === 0 && !buzzerOn) return;
   const now = millis();
   if (S32(U(now - nextBeepChange)) < 0) return;
   if (buzzerOn) { digitalWrite(BUZZER_PIN, LOW); buzzerOn = false; beepsLeft--; nextBeepChange = U(now + beepOffMs); }
   else { digitalWrite(BUZZER_PIN, HIGH); buzzerOn = true; nextBeepChange = U(now + beepOnMs); }
+}
+
+// MUSIC (non-blocking, for the secret arcade). Notes: [midi (0 = rest), length in 16ths]
+const SIXTEENTH_MS = 110, NOTE_GAP_MS = 12;
+let mSong = null, mLen = 0, mIdx = 0, mNoteAt = 0, mSounding = false;
+function musicPlaying() { return mSong !== null; }
+const HZ8 = [4186, 4435, 4699, 4978, 5274, 5588, 5920, 6272, 6645, 7040, 7459, 7902];
+function midiHz(m) { return HZ8[m % 12] >> (8 - (idiv(m, 12) - 1)); }
+function musicNoteOn() {
+  const m = mSong[mIdx][0];
+  if (m) { tone(BUZZER_PIN, midiHz(m)); mSounding = true; }
+  else if (mSounding) { noTone(BUZZER_PIN); mSounding = false; }
+}
+function musicStop() {
+  if (!mSong) return;
+  mSong = null;
+  noTone(BUZZER_PIN); digitalWrite(BUZZER_PIN, LOW);
+  mSounding = false;
+}
+function musicStart(song, len) {
+  musicStop();
+  if (!settings.soundOn) return;
+  beepsLeft = 0; buzzerOn = false;
+  mSong = song; mLen = len; mIdx = 0; mNoteAt = millis();
+  musicNoteOn();
+}
+function serviceMusic() {
+  if (!mSong) return;
+  const now = millis();
+  const dur = mSong[mIdx][1] * SIXTEENTH_MS;
+  if (mSounding && U(now - mNoteAt) >= dur - NOTE_GAP_MS) { noTone(BUZZER_PIN); mSounding = false; }
+  if (U(now - mNoteAt) < dur) return;
+  mNoteAt = U(mNoteAt + dur);
+  if (++mIdx >= mLen) { musicStop(); return; }
+  musicNoteOn();
 }
 
 // ACTIVITY VS USUAL
@@ -1456,7 +1496,6 @@ const G_READY = 0, G_PLAY = 1, G_OVER = 2;
 let gState = G_READY, gScore = 0, gDrawnY = -1, gY = 0, gVy = 0;
 const gPipeX = [0, 0, 0], gPipeGap = [0, 0, 0], gPipeCol = [0, 0, 0], gScored = [false, false, false];
 let gLastFrame = 0, gOverAt = 0;
-function gameActive() { return currentApp === APP_GAME && gState === G_PLAY; }
 function gRandGap() { return GM_TOP + 10 + random(GM_BOT - GM_TOP - GM_GAP - 20); }
 function gNewPipe(i, x) { gPipeX[i] = x; gPipeGap[i] = gRandGap(); gScored[i] = false; gPipeCol[i] = GM_COLOURS[random(4)]; }
 function gPipeCols(i, x0, x1, c) {
@@ -1508,7 +1547,7 @@ function gamePress() {
   else if (U(millis() - gOverAt) >= 600) gReset();
 }
 function gameEnter() { drawTitle("Glide", COL_BUTTER); gReset(); }
-function gameHold() { openApp(APP_EXERCISE); }
+function gameHold() { openApp(APP_ARCADE); }
 function gameUpdate() {
   const now = millis();
   if (gState !== G_PLAY || U(now - gLastFrame) < GM_FRAME_MS) return;
@@ -1530,6 +1569,251 @@ function gameUpdate() {
   gDrawBird();
   if (hit) gGameOver();
 }
+
+// ---------- Secret arcade ----------
+let arcadeSel = 0;
+const ARC_ROWS = 3;
+function arcadeRow(i) {
+  const NAMES = ["Glide", "Dash", "Back"];
+  const y = 30 + i * 17, sel = i === arcadeSel;
+  drawRow(y, NAMES[i], sel);
+  let v = "";
+  if (i === 0) v = snprintf(12, "best %u", settings.gameBest);
+  else if (i === 1) v = snprintf(12, "best %u%%", settings.dashBest);
+  if (v) drawTextBg(118 - v.length * 6, y + 3, v, sel ? COL_BUTTER : COL_FAINT, 1, sel ? COL_CARD : COL_BG);
+}
+function arcadeAbout() {
+  let a, b;
+  if (arcadeSel === 0) { a = "Tap to flap through"; b = "the gaps"; }
+  else if (arcadeSel === 1) { a = "Tap to jump, hold"; b = "to keep jumping"; }
+  else { a = "Back to Exercise"; b = ""; }
+  tft.fillRect(0, 92, 128, 30, COL_BG);
+  drawCentered(96, a, COL_SUB, 1);
+  drawCentered(108, b, COL_SUB, 1);
+}
+function arcadeEnter() {
+  drawTitle("Arcade", COL_BUTTER);
+  for (let i = 0; i < ARC_ROWS; i++) arcadeRow(i);
+  arcadeAbout();
+  drawFooter("tap: next - hold: go");
+}
+function arcadeTap() { const old = arcadeSel; arcadeSel = (arcadeSel + 1) % ARC_ROWS; arcadeRow(old); arcadeRow(arcadeSel); arcadeAbout(); }
+function arcadeHold() { if (arcadeSel === 0) openApp(APP_GAME); else if (arcadeSel === 1) openApp(APP_DASH); else openApp(APP_EXERCISE); }
+
+// ---------- Hidden game 2: Dash ----------
+const DO_SPIKE = 0, DO_BLOCK = 1;
+// [x, y, type, w, h] in blocks, from tools/dash_level.py
+const DASH_LEVEL = [
+  [16,0,0,1,1], [28,0,0,1,1], [36,0,0,1,1], [44,0,0,1,1], [52,0,0,1,1], [53,0,0,1,1], [60,0,1,4,1], [72,0,0,1,1],
+  [80,0,0,1,1], [81,0,0,1,1], [88,0,1,6,1], [92,1,0,1,1], [102,0,1,2,1], [104,0,1,2,2], [106,0,1,3,3], [109,0,0,1,1],
+  [110,0,0,1,1], [111,0,0,1,1], [112,0,0,1,1], [120,0,0,1,1], [124,0,0,1,1], [125,0,0,1,1], [132,0,1,3,1], [135,0,0,1,1],
+  [136,0,0,1,1], [137,0,1,3,1], [146,0,0,1,1], [150,0,0,1,1], [151,0,0,1,1], [156,0,0,1,1], [164,0,0,1,1], [165,0,0,1,1],
+  [172,0,0,1,1], [173,0,0,1,1], [174,0,0,1,1], [182,0,0,1,1], [186,0,0,1,1], [187,0,0,1,1], [194,0,1,8,1], [198,1,0,1,1],
+  [202,0,0,1,1], [203,0,0,1,1], [212,0,0,1,1], [213,0,0,1,1], [214,0,0,1,1], [222,0,0,1,1], [226,0,0,1,1], [232,0,1,2,1],
+  [234,0,1,12,2], [240,2,0,1,1], [246,0,0,1,1], [247,0,0,1,1], [248,0,0,1,1], [249,0,0,1,1], [256,0,0,1,1], [257,0,0,1,1],
+  [258,0,0,1,1], [266,0,1,2,1], [268,0,1,2,2], [270,0,1,4,3], [274,0,0,1,1], [275,0,0,1,1], [276,0,0,1,1], [277,0,0,1,1],
+  [284,0,0,1,1], [285,0,0,1,1], [294,0,0,1,1], [298,0,0,1,1], [299,0,0,1,1], [306,0,0,1,1], [307,0,0,1,1], [308,0,0,1,1],
+  [316,0,1,8,1], [320,1,0,1,1], [324,0,0,1,1], [325,0,0,1,1], [334,0,0,1,1], [338,0,0,1,1], [342,0,0,1,1], [343,0,0,1,1],
+  [344,0,0,1,1], [352,0,1,2,1], [354,0,1,2,2], [356,0,1,4,3], [360,0,0,1,1], [361,0,0,1,1], [362,0,0,1,1], [363,0,0,1,1],
+  [370,0,0,1,1], [371,0,0,1,1], [378,0,0,1,1], [382,0,0,1,1], [383,0,0,1,1], [384,0,0,1,1], [392,0,0,1,1], [393,0,0,1,1],
+  [400,0,0,1,1], [404,0,0,1,1], [408,0,0,1,1], [409,0,0,1,1],
+];
+const DASH_COUNT = DASH_LEVEL.length;
+const DASH_SONG = [
+  [69,2],[81,2],[69,2],[81,2],[69,2],[81,2],[69,2],[81,2],[65,2],[77,2],[65,2],[77,2],[67,2],[79,2],[67,2],[79,2],
+  [76,2],[81,2],[76,2],[72,2],[74,2],[76,2],[72,2],[69,2],[77,3],[76,1],[72,2],[69,2],[72,4],[69,2],[72,2],[79,2],
+  [76,2],[79,2],[84,2],[83,2],[79,2],[76,2],[74,2],[74,4],[71,2],[74,2],[79,6],[0,2],[76,2],[81,2],[76,2],[72,2],
+  [74,2],[76,2],[72,2],[69,2],[77,2],[81,2],[84,4],[81,2],[77,2],[81,4],[83,2],[79,2],[74,2],[79,2],[83,4],[86,4],
+  [88,6],[86,2],[84,2],[83,2],[81,4],[81,1],[81,1],[84,2],[81,2],[77,2],[81,1],[81,1],[84,2],[86,2],[84,2],[83,1],
+  [83,1],[86,2],[83,2],[79,2],[83,1],[83,1],[86,2],[88,2],[86,2],[79,2],[76,2],[83,2],[79,2],[88,4],[86,2],[83,2],
+  [84,2],[83,2],[81,2],[76,2],[81,8],[81,1],[81,1],[84,2],[81,2],[77,2],[81,1],[81,1],[84,2],[86,2],[84,2],[83,1],
+  [83,1],[86,2],[83,2],[79,2],[83,1],[83,1],[86,2],[88,2],[86,2],[79,2],[83,2],[88,2],[91,2],[88,2],[86,2],[83,2],
+  [80,2],[81,4],[76,2],[81,2],[84,2],[88,2],[93,4],[76,2],[81,2],[76,2],[72,2],[74,2],[76,2],[72,2],[69,2],[77,3],
+  [76,1],[72,2],[69,2],[72,4],[69,2],[72,2],[79,2],[76,2],[79,2],[84,2],[83,2],[79,2],[76,2],[74,2],[74,4],[71,2],
+  [74,2],[79,6],[0,2],[76,2],[81,2],[76,2],[72,2],[74,2],[76,2],[72,2],[69,2],[77,2],[81,2],[84,4],[81,2],[77,2],
+  [81,4],[83,2],[79,2],[74,2],[79,2],[83,4],[86,4],[88,6],[86,2],[84,2],[83,2],[81,4],[81,4],[76,4],[72,4],[69,4],
+  [81,8],[0,8],
+];
+const DASH_CRASH = [
+  [76,1],[72,1],[69,1],[64,3],
+];
+const DASH_WIN = [
+  [72,1],[76,1],[79,1],[84,2],[79,1],[84,6],
+];
+const DS_TOP = 34, DS_GROUND = 120, DS_CUBE_X = 24, DS_CUBE = 10, DS_BLOCK = 10, DS_SPEED = 3, DS_SUB = 16;
+const DS_GRAV = 14, DS_JUMP = -112, DS_MAX_FALL = 160, DS_SNAP = 6, DS_BUFFER = 3, DS_LEVEL_END = 440;
+const DS_FRAME_MS = 33, DS_RESTART_MS = 1200;
+const D_READY = 0, D_PLAY = 1, D_OVER = 2, D_WIN = 3;
+let dState = D_READY, dAttempt = 0, dCam = 0, dDrawnCam = 0, dY = 0, dVy = 0, dBuffer = 0;
+let dOnGround = true, dHoldFromPlay = false, dDrawnY = -1, dFirst = 0, dBarPx = 0, dPctShown = -1;
+let dLastFrame = 0, dOverAt = 0;
+function dObjX(i, cam) { return DS_CUBE_X + DASH_LEVEL[i][0] * DS_BLOCK - cam; }
+function dPct() { const p = idiv(dCam * 100, DS_LEVEL_END * DS_BLOCK); return p > 100 ? 100 : p; }
+function dFill(x0, x1, y, h, c) { if (x0 < 0) x0 = 0; if (x1 > 128) x1 = 128; if (x1 > x0) tft.fillRect(x0, y, x1 - x0, h, c); }
+function dBand(ox, nx, l, r, y, h, c, full) {
+  dFill(max(nx + r, ox + l), ox + r, y, h, COL_BG);
+  if (full) dFill(nx + l, nx + r, y, h, c); else dFill(nx + l, min(ox + l, nx + r), y, h, c);
+}
+function dDrawObj(i, ox, nx, full) {
+  const [, oy, type, ow, oh] = DASH_LEVEL[i];
+  const top = DS_GROUND - (oy + oh) * DS_BLOCK;
+  if (type === DO_BLOCK) {
+    const w = ow * DS_BLOCK, h = oh * DS_BLOCK;
+    dBand(ox, nx, 0, w, top, 2, COL_SKY, full);
+    dBand(ox, nx, 0, w, top + 2, h - 2, COL_SKY_DIM, full);
+  } else {
+    for (let k = 0; k < 5; k++) dBand(ox, nx, 4 - k, 6 + k, top + 2 * k, 2, COL_CORAL, full);
+  }
+}
+function dTicks(cam, c) { for (let x = -(cam % 16); x < 128; x += 16) dFill(x, x + 3, DS_GROUND + 5, 2, c); }
+function dEraseCube(y) {
+  if (dDrawnY < 0 || y === dDrawnY) return;
+  const dy = y - dDrawnY;
+  if (dy >= DS_CUBE || -dy >= DS_CUBE) tft.fillRect(DS_CUBE_X, dDrawnY, DS_CUBE, DS_CUBE, COL_BG);
+  else if (dy > 0) tft.fillRect(DS_CUBE_X, dDrawnY, DS_CUBE, dy, COL_BG);
+  else tft.fillRect(DS_CUBE_X, y + DS_CUBE, DS_CUBE, -dy, COL_BG);
+}
+function dPaintCube(y, c) {
+  tft.fillRect(DS_CUBE_X, y, DS_CUBE, DS_CUBE, c);
+  tft.fillRect(DS_CUBE_X + 3, y + 3, 4, 4, COL_BG);
+  dDrawnY = y;
+}
+function dDrawCube(c) { const y = idiv(dY, DS_SUB); dEraseCube(y); dPaintCube(y, c); }
+function dRender() {
+  const dx = dCam - dDrawnCam, oldY = dDrawnY, y = idiv(dY, DS_SUB);
+  dEraseCube(y);
+  if (dx > 0) {
+    dTicks(dDrawnCam, COL_CARD);
+    for (let i = dFirst; i < DASH_COUNT; i++) {
+      const ox = dObjX(i, dDrawnCam), nx = ox - dx;
+      if (nx >= 128) break;
+      const w = DASH_LEVEL[i][3] * DS_BLOCK;
+      if (ox + w <= 0) { if (i === dFirst) dFirst++; continue; }
+      const top = DS_GROUND - (DASH_LEVEL[i][1] + DASH_LEVEL[i][4]) * DS_BLOCK, bot = DS_GROUND - DASH_LEVEL[i][1] * DS_BLOCK;
+      const underCube = oldY >= 0 && ox < DS_CUBE_X + DS_CUBE && ox + w > DS_CUBE_X && oldY < bot && oldY + DS_CUBE > top;
+      dDrawObj(i, ox, nx, underCube);
+    }
+    dTicks(dCam, COL_FAINT);
+    dDrawnCam = dCam;
+  }
+  dPaintCube(y, COL_BUTTER);
+  let px = idiv(dCam * 120, DS_LEVEL_END * DS_BLOCK);
+  if (px > 120) px = 120;
+  if (px > dBarPx) { tft.fillRect(4 + dBarPx, 30, px - dBarPx, 2, COL_BUTTER); dBarPx = px; }
+  const pct = dPct();
+  if (pct !== dPctShown) { drawRight(122, 19, snprintf(8, "%3d%%", pct), COL_FG, 1); dPctShown = pct; }
+}
+function dStep() {
+  dCam += DS_SPEED;
+  if (dOnGround && (touchDown || dBuffer > 0)) { dVy = DS_JUMP; dBuffer = 0; }
+  if (dBuffer > 0) dBuffer--;
+  const py = dY;
+  dVy += DS_GRAV; if (dVy > DS_MAX_FALL) dVy = DS_MAX_FALL;
+  dY += dVy;
+  dOnGround = false;
+  const cubeH = DS_CUBE * DS_SUB;
+  if (dY + cubeH >= DS_GROUND * DS_SUB) { dY = DS_GROUND * DS_SUB - cubeH; dVy = 0; dOnGround = true; }
+  for (let i = dFirst; i < DASH_COUNT; i++) {
+    const sx = dObjX(i, dCam);
+    if (sx >= DS_CUBE_X + DS_CUBE) break;
+    const [, oy, type, ow, oh] = DASH_LEVEL[i];
+    if (type !== DO_BLOCK || sx + ow * DS_BLOCK <= DS_CUBE_X) continue;
+    const top = (DS_GROUND - (oy + oh) * DS_BLOCK) * DS_SUB, bot = (DS_GROUND - oy * DS_BLOCK) * DS_SUB;
+    if (dY + cubeH <= top || dY >= bot) continue;
+    if (dVy >= 0 && py + cubeH - top <= DS_SNAP * DS_SUB) { dY = top - cubeH; dVy = 0; dOnGround = true; }
+    else return false;
+  }
+  for (let i = dFirst; i < DASH_COUNT; i++) {
+    const sx = dObjX(i, dCam);
+    if (sx >= DS_CUBE_X + DS_CUBE) break;
+    const [, oy, type] = DASH_LEVEL[i];
+    if (type !== DO_SPIKE || sx + 7 <= DS_CUBE_X || sx + 3 >= DS_CUBE_X + DS_CUBE) continue;
+    const top = DS_GROUND - (oy + 1) * DS_BLOCK;
+    if (dY + cubeH <= (top + 4) * DS_SUB || dY >= (top + 10) * DS_SUB) continue;
+    return false;
+  }
+  return true;
+}
+function dDrawFooter() {
+  if (dState === D_READY) drawFooter(snprintf(24, "best %u%% - hold exit", settings.dashBest));
+  else if (dState === D_PLAY) drawFooter(snprintf(24, "attempt %d", dAttempt));
+  else drawFooter("tap retry - hold exit");
+}
+function dReset() {
+  tft.fillRect(0, 28, 128, DS_GROUND - 28, COL_BG);
+  tft.fillRect(4, 30, 120, 2, COL_CARD);
+  tft.drawFastHLine(0, DS_GROUND, 128, COL_FAINT);
+  tft.fillRect(0, DS_GROUND + 1, 128, 143 - DS_GROUND, COL_CARD);
+  dCam = 0; dDrawnCam = 0; dFirst = 0; dBarPx = 0; dPctShown = -1;
+  dY = (DS_GROUND - DS_CUBE) * DS_SUB; dVy = 0; dOnGround = true; dBuffer = 0; dDrawnY = -1;
+  for (let i = 0; i < DASH_COUNT && dObjX(i, 0) < 128; i++) dDrawObj(i, dObjX(i, 0), dObjX(i, 0), true);
+  dTicks(0, COL_FAINT);
+  dRender();
+}
+function dStart() {
+  dAttempt++;
+  dReset();
+  dState = D_PLAY;
+  dLastFrame = millis();
+  musicStart(DASH_SONG, DASH_SONG.length);
+  dDrawFooter();
+}
+function dCard(big, bigCol, small, smallCol) {
+  tft.fillRoundRect(14, 50, 100, 42, 8, COL_CARD);
+  drawTextBg(idiv(128 - big.length * 12, 2), 56, big, bigCol, 2, COL_CARD);
+  drawTextBg(idiv(128 - small.length * 6, 2), 78, small, smallCol, 1, COL_CARD);
+}
+function dCrash() {
+  dState = D_OVER; dOverAt = millis();
+  musicStart(DASH_CRASH, DASH_CRASH.length);
+  dDrawCube(COL_CORAL);
+  const pct = dPct(), best = pct > settings.dashBest;
+  if (best) { settings.dashBest = pct; saveSettings(); }
+  dCard(snprintf(8, "%d%%", pct), best ? COL_BUTTER : COL_FG, best ? "new best" : snprintf(20, "attempt %d", dAttempt), best ? COL_BUTTER : COL_SUB);
+  dDrawFooter();
+}
+function dWin() {
+  dState = D_WIN; dOverAt = millis();
+  musicStart(DASH_WIN, DASH_WIN.length);
+  if (settings.dashBest < 100) { settings.dashBest = 100; saveSettings(); }
+  dCard("100%", COL_BUTTER, snprintf(20, "in %d attempt%s", dAttempt, dAttempt === 1 ? "" : "s"), COL_BUTTER);
+  drawFooter("tap again - hold exit");
+}
+function dashPress() {
+  dHoldFromPlay = dState === D_PLAY;
+  if (dHoldFromPlay) dBuffer = DS_BUFFER;
+}
+function dashTap() {
+  if (dHoldFromPlay) return;
+  const now = millis();
+  if (dState === D_READY) dStart();
+  else if (dState === D_OVER && U(now - dOverAt) >= 300) dStart();
+  else if (dState === D_WIN && U(now - dOverAt) >= 800) { dAttempt = 0; dStart(); }
+}
+function dashEnter() {
+  drawTitle("Dash", COL_BUTTER);
+  dState = D_READY; dAttempt = 0;
+  dReset();
+  drawCentered(64, "tap to start", COL_SUB, 1);
+  dDrawFooter();
+}
+function dashHold() { if (!dHoldFromPlay) openApp(APP_ARCADE); }
+function dashBusy() { return dState === D_PLAY; }
+function dashUpdate() {
+  const now = millis();
+  if (dState === D_OVER) { if (!touchDown && U(now - dOverAt) >= DS_RESTART_MS) dStart(); return; }
+  if (dState !== D_PLAY) return;
+  let moved = false;
+  for (let n = 0; n < 4 && U(now - dLastFrame) >= DS_FRAME_MS; n++) {
+    dLastFrame = U(dLastFrame + DS_FRAME_MS);
+    moved = true;
+    if (!dStep()) { dRender(); dCrash(); return; }
+    if (dCam >= DS_LEVEL_END * DS_BLOCK) { dRender(); dWin(); return; }
+  }
+  if (U(now - dLastFrame) >= 4 * DS_FRAME_MS) dLastFrame = now;
+  if (moved) dRender();
+}
+function gameActive() { return (currentApp === APP_GAME && gState === G_PLAY) || (currentApp === APP_DASH && dState === D_PLAY); }
 
 // ---------- Boot ----------
 let bootStart = 0, bootLastShown = -1;
@@ -1587,8 +1871,11 @@ const apps = [
   { enter: bootEnter,     update: bootUpdate,     onTap: bootNewDay,   onHold: bootContinue,     busy: alwaysBusy },
   { enter: setClockEnter, update: noUpdate,       onTap: setClockTap,  onHold: setClockHold,     busy: notBusy },
   { enter: gameEnter,     update: gameUpdate,     onTap: noTap,        onHold: gameHold,         busy: notBusy },
+  { enter: arcadeEnter,   update: noUpdate,       onTap: arcadeTap,    onHold: arcadeHold,       busy: notBusy },
+  { enter: dashEnter,     update: dashUpdate,     onTap: dashTap,      onHold: dashHold,         busy: dashBusy },
 ];
 function openApp(id) {
+  musicStop();
   currentApp = id;
   lastInput = millis();
   footerSaved = ""; footerDots = false;
@@ -1603,7 +1890,7 @@ function openApp(id) {
 function unlockScreen() { if (locked) { locked = false; drawStatusBar(); } }
 function showLockedHint() { hintUntil = U(millis() + 1200); tft.fillRect(0, 145, 128, 10, COL_BG); drawCentered(147, "locked: press longer", COL_PEACH, 1); }
 function longHoldMs() { if (currentApp === APP_EXERCISE) return SECRET_HOLD_MS; if (currentApp === APP_SETCLOCK) return LONG_HOLD_MS; return 0; }
-function onLongHold() { if (currentApp === APP_EXERCISE) openApp(APP_GAME); else if (currentApp === APP_SETCLOCK) setClockUndo(); }
+function onLongHold() { if (currentApp === APP_EXERCISE) openApp(APP_ARCADE); else if (currentApp === APP_SETCLOCK) setClockUndo(); }
 function holdName(longHold) {
   if (longHold) return currentApp === APP_SETCLOCK ? "-1 (undo)" : "?";
   switch (currentApp) {
@@ -1614,6 +1901,8 @@ function holdName(longHold) {
     case APP_CHECK: return "back";
     case APP_BOOT: return "continue day";
     case APP_GAME: return "exit";
+    case APP_ARCADE: return arcadeSel === ARC_ROWS - 1 ? "back" : "play";
+    case APP_DASH: return "exit";
     case APP_SETCLOCK:
       if (!rtcFound) return "back";
       if (scField < SC_ACTION) return "next field";
@@ -1637,11 +1926,13 @@ function serviceTouch() {
   if (touched && !touchDown) {
     touchDown = true; touchCancelled = false; touchStart = now; longShown = false;
     if (currentApp === APP_GAME) { lastInput = now; gamePress(); }
+    else if (currentApp === APP_DASH) { lastInput = now; dashPress(); }
   } else if (touched && touchDown && !touchCancelled) {
     const held = U(now - touchStart);
     if (held >= RESTING_MS) { touchCancelled = true; clearHoldBar(); clearHoldLabel(); return; }
+    if (currentApp === APP_DASH && dHoldFromPlay) return;
     const lockedHere = locked && currentApp === APP_GLANCE;
-    const barDelay = currentApp === APP_GAME ? GAME_BAR_DELAY_MS : HOLD_BAR_DELAY_MS;
+    const barDelay = currentApp === APP_GAME || currentApp === APP_DASH ? GAME_BAR_DELAY_MS : HOLD_BAR_DELAY_MS;
     if (held >= barDelay) drawHoldBar(held, lockedHere && held < LOCKED_TAP_MS ? COL_FAINT : COL_SKY);
     const lh = longHoldMs();
     if (lh && held >= lh && !longShown) { longShown = true; tft.fillRect(4, 157, 120, 2, COL_BUTTER); holdBarPx = 120; }
@@ -1681,6 +1972,13 @@ function updateLcd() {
   if (currentApp === APP_GAME) {
     lcdColor(185, 160, 255);
     a = snprintf(17, "GLIDE  SCORE %d", gScore); b = snprintf(17, "BEST %u", settings.gameBest);
+  } else if (currentApp === APP_ARCADE) {
+    lcdColor(185, 160, 255);
+    a = "SECRET ARCADE"; b = "TAP NEXT HOLD GO";
+  } else if (currentApp === APP_DASH) {
+    lcdColor(255, 230, 140);
+    if (dState === D_WIN) { a = "LEVEL COMPLETE!"; b = snprintf(17, "TRIES %d", dAttempt); }
+    else { a = snprintf(17, "DASH  %d%%", dPct()); b = snprintf(17, "TRY %d  BEST %u%%", dAttempt, settings.dashBest); }
   } else if (testActive()) {
     lcdColor(185, 160, 255);
     if (testState === T_RUNNING) { a = snprintf(17, "TEST  STAND %d/5", testStands); b = snprintf(17, "TIME  %s", fmtTenths(U(now - testStart), 12)); }
@@ -1751,6 +2049,7 @@ function loop() {
   serviceClock();
   serviceSerialClock();
   serviceBuzzer();
+  serviceMusic();
   serviceTft();
   if (U(now - lastLcdUpdate) >= 250) { lastLcdUpdate = now; updateLcd(); }
   if (U(now - lastStatusUpdate) >= 1000) { lastStatusUpdate = now; drawStatusBar(); }
@@ -1790,7 +2089,9 @@ function debug() {
     "days stored (head)": `${settings.dayCount} (head ${settings.dayHead})`,
     "tests stored / #": `${settings.testCount} / ${settings.testNumber}`,
     "testState": ["WAIT_SIT", "COUNTDOWN", "RUNNING", "RESULT"][testState] + (testState === T_RUNNING ? ` (${testStands}/5)` : ""),
-    "game best": settings.gameBest,
+    "game best (Glide / Dash)": `${settings.gameBest} / ${settings.dashBest}%`,
+    "Dash": currentApp === APP_DASH ? `${["READY", "PLAY", "OVER", "WIN"][dState]}, attempt ${dAttempt}, ${dPct()}%, cam ${dCam}, y ${idiv(dY, DS_SUB)}` : "-",
+    "music": mSong ? `note ${mIdx + 1}/${mLen}${toneHz ? `, ${toneHz} Hz` : ""}` : "off",
     "checkpoint in EEPROM": cp.magic === CP_MAGIC ? `yes, date ${cp.date}, ${cp.reps} reps, elapsed ${fd(cp.elapsedMs)}` : "none",
     "EEPROM bytes written": eeWrites,
   };
@@ -1806,7 +2107,7 @@ let currentSketch = null;
 function boot() {
   bootAbs = simAbs;
   millisStart = document.getElementById("nearWrap").checked ? (2 ** 32 - 120000) : 0;
-  buzzerHigh = false; audioSet(false);
+  buzzerHigh = false; toneHz = 0; audioTone(0);
   lcd.begin(); lcd.rgb = [0, 0, 0];
   tft.fillScreen(0x0000);
   currentSketch = createSketch();
@@ -1863,7 +2164,7 @@ function render() {
   const lcdEl = document.getElementById("lcd");
   lcdEl.textContent = lcd.rows.join("\n");
   lcdEl.style.background = `rgb(${lcd.rgb.join(",")})`;
-  document.getElementById("buzz").classList.toggle("on", buzzerHigh);
+  document.getElementById("buzz").classList.toggle("on", buzzerHigh || toneHz > 0);
   document.getElementById("seatPill").textContent = input.seat ? "pressed" : "empty";
   document.getElementById("seatToggle").innerHTML = (input.seat ? "Stand up (empty)" : "Sit down") + " <kbd>S</kbd>";
   document.getElementById("touchpad").classList.toggle("down", input.touch);
@@ -1892,6 +2193,12 @@ let actx = null, osc = null, gain = null;
 function audioSet(on) {
   if (!actx || !document.getElementById("sound").checked) { if (gain) gain.gain.value = 0; return; }
   gain.gain.setTargetAtTime(on ? 0.05 : 0, actx.currentTime, 0.002);
+}
+// tone(): the buzzer plays this pitch; noTone() goes back to the plain beep
+function audioTone(hz) {
+  if (!actx) return;
+  osc.frequency.setValueAtTime(hz || 2700, actx.currentTime);
+  audioSet(hz > 0 || buzzerHigh);
 }
 function audioInit() {
   if (actx) return;
@@ -1931,7 +2238,7 @@ $("speed").addEventListener("change", e => { speed = +e.target.value; });
 $("pauseBtn").addEventListener("click", () => { paused = !paused; $("pauseBtn").textContent = paused ? "Run" : "Pause"; $("pauseBtn").classList.toggle("on", paused); });
 $("stepBtn").addEventListener("click", () => { for (let i = 0; i < 20; i++) advance(1); });
 document.querySelectorAll("[data-jump]").forEach(b => b.addEventListener("click", () => { jumpLeft += +b.dataset.jump; jumpTotal = jumpLeft; }));
-$("sound").addEventListener("change", e => { if (e.target.checked) audioInit(); audioSet(buzzerHigh); });
+$("sound").addEventListener("change", e => { if (e.target.checked) audioInit(); audioTone(toneHz); });
 
 $("powerCycle").addEventListener("click", () => { events.length = 0; input.touch = false; rtcHw.powerLoss(); boot(); });
 $("reupload").addEventListener("click", () => { events.length = 0; input.touch = false; setCompileTimeToNow(); Serial.println(`--- uploaded, compiled ${compileDate} ${compileTime} ---`); boot(); });

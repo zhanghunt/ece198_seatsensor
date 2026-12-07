@@ -23,8 +23,14 @@
   2026-11-08 13:45:00  into the Serial Monitor (115200 baud, "Newline"). Until it's set, the device works
   as before: hours since power-on and a "New day / continue" boot screen.
 
-  Hidden game: on the Exercise page, hold the touch sensor for 2-4 s (the
-  hold bar turns butter at 2 s), then let go. Tap to flap, hold to exit.
+  Secret arcade: on the Exercise page, hold the touch sensor for 2-4 s (the
+  hold bar turns butter at 2 s), then let go. Tap to pick a game, hold to play:
+    Glide - tap to flap through the gaps, hold to exit.
+    Dash  - an auto-runner: tap to jump over spikes and onto blocks, keep
+            holding to jump again as soon as you land. The buzzer plays an
+            original chiptune in time with the level. Hold to exit after a crash.
+  The level is checked beatable by tools/dash_level.py, which also writes
+  DASH_LEVEL below; tools/dash_song.py writes the song tables.
 
   The screens match the browser simulator coordinate for coordinate.
 */
@@ -120,7 +126,8 @@ const int MAX_TESTS = 12;
 const int MAX_DAYS  = 90;
 
 enum { APP_GLANCE, APP_PATTERN, APP_WEEK, APP_TRENDS, APP_EXERCISE,
-       APP_MENU, APP_TEST_RUN, APP_CHECK, APP_BOOT, APP_SETCLOCK, APP_GAME, APP_COUNT };
+       APP_MENU, APP_TEST_RUN, APP_CHECK, APP_BOOT, APP_SETCLOCK, APP_GAME,
+       APP_ARCADE, APP_DASH, APP_COUNT };
 const int CAROUSEL[] = {APP_GLANCE, APP_PATTERN, APP_WEEK, APP_TRENDS, APP_EXERCISE};
 const int NUM_CAROUSEL = 5;
 
@@ -156,8 +163,8 @@ struct Settings {
   uint8_t  dayCount;             // days stored
   uint8_t  dayHead;              // ring position of the oldest day
   uint32_t buildId;              // which upload last set the clock
-  uint16_t gameBest;             // hidden game's best score
-  uint16_t reserved;             // spare (these 4 bytes keep the old layout)
+  uint16_t gameBest;             // Glide's best score
+  uint16_t dashBest;             // Dash's best progress, 0-100 % (was a spare, so the layout is unchanged)
   TestResult tests[MAX_TESTS];   // oldest first
 };
 
@@ -174,6 +181,11 @@ struct Checkpoint {
   uint8_t  remTot;
   uint8_t  slots[SLOT_BYTES];
 };
+
+// Secret arcade (declared up here so the Arduino IDE's generated prototypes can use them)
+struct Note { uint8_t midi; uint8_t len; };              // a buzzer note: MIDI number (0 = rest), length in 16ths
+enum { DO_SPIKE, DO_BLOCK };
+struct DashObj { uint16_t x; uint8_t y, type, w, h; };   // a Dash object, in blocks; y = blocks above the ground
 
 const uint32_t SETTINGS_MAGIC = 0x5EA70201;
 const uint32_t CP_MAGIC       = 0xC0FFEE03;
@@ -258,6 +270,7 @@ void openApp(int id);
 void testOnStand(unsigned long now);
 bool testActive();
 bool gameActive();
+bool musicPlaying();
 void closeDay();
 void drawStatusBar();
 void drawDots();
@@ -336,7 +349,7 @@ void setDefaults() {
   settings.dayHead = 0;
   settings.buildId = 0;
   settings.gameBest = 0;
-  settings.reserved = 0;
+  settings.dashBest = 0;
   for (int i = 0; i < MAX_TESTS; i++) { settings.tests[i].n = 0; settings.tests[i].ds = 0; }
 }
 
@@ -348,6 +361,7 @@ void loadSettings() {
              settings.testCount > MAX_TESTS ||
              settings.dayCount > MAX_DAYS || settings.dayHead >= MAX_DAYS;
   if (!bad && settings.gameBest > 9999) settings.gameBest = 0;   // old firmware's bytes
+  if (!bad && settings.dashBest > 100) settings.dashBest = 0;
   if (bad) {
     setDefaults();
     saveSettings();
@@ -381,7 +395,7 @@ bool buzzerOn = false;
 unsigned long beepOnMs = 80, beepOffMs = 120, nextBeepChange = 0;
 
 void beepPattern(int count, unsigned long onMs, unsigned long offMs) {
-  if (!settings.soundOn) return;
+  if (!settings.soundOn || musicPlaying()) return;     // a game tune has the pin
   beepsLeft = count; beepOnMs = onMs; beepOffMs = offMs;
   buzzerOn = false;
   digitalWrite(BUZZER_PIN, LOW);
@@ -389,6 +403,7 @@ void beepPattern(int count, unsigned long onMs, unsigned long offMs) {
 }
 
 void serviceBuzzer() {
+  if (musicPlaying()) return;
   if (beepsLeft == 0 && !buzzerOn) return;
   unsigned long now = millis();
   if ((long)(now - nextBeepChange) < 0) return;
@@ -399,6 +414,54 @@ void serviceBuzzer() {
     digitalWrite(BUZZER_PIN, HIGH); buzzerOn = true;
     nextBeepChange = now + beepOnMs;
   }
+}
+
+// ============================================================
+// MUSIC (non-blocking, for the secret arcade)
+// tone() sets the buzzer's pitch. Notes are MIDI numbers (0 = rest) with
+// lengths in 16th notes. While a tune plays, the beeps above stay quiet,
+// since both drive D3. Timing is anchored to millis() so it doesn't drift.
+// ============================================================
+const unsigned long SIXTEENTH_MS = 110;    // 136 BPM; in Dash one 16th = one block of scroll
+const unsigned long NOTE_GAP_MS  = 12;     // a short silence so repeated notes sound separate
+const Note* mSong = NULL;
+int mLen = 0, mIdx = 0;
+unsigned long mNoteAt = 0;
+bool mSounding = false;
+
+bool musicPlaying() { return mSong != NULL; }
+unsigned int midiHz(uint8_t m) {
+  static const uint16_t HZ8[12] = {4186, 4435, 4699, 4978, 5274, 5588, 5920, 6272, 6645, 7040, 7459, 7902};  // C8..B8
+  return HZ8[m % 12] >> (8 - (m / 12 - 1));                                                       // A4 (69) = 440
+}
+void musicNoteOn() {
+  uint8_t m = mSong[mIdx].midi;
+  if (m) { tone(BUZZER_PIN, midiHz(m)); mSounding = true; }
+  else if (mSounding) { noTone(BUZZER_PIN); mSounding = false; }
+}
+void musicStop() {
+  if (!mSong) return;
+  mSong = NULL;
+  noTone(BUZZER_PIN);
+  digitalWrite(BUZZER_PIN, LOW);
+  mSounding = false;
+}
+void musicStart(const Note* song, int len) {
+  musicStop();
+  if (!settings.soundOn) return;
+  beepsLeft = 0; buzzerOn = false;         // the tune takes over the pin
+  mSong = song; mLen = len; mIdx = 0; mNoteAt = millis();
+  musicNoteOn();
+}
+void serviceMusic() {
+  if (!mSong) return;
+  unsigned long now = millis();
+  unsigned long dur = mSong[mIdx].len * SIXTEENTH_MS;
+  if (mSounding && now - mNoteAt >= dur - NOTE_GAP_MS) { noTone(BUZZER_PIN); mSounding = false; }
+  if (now - mNoteAt < dur) return;
+  mNoteAt += dur;
+  if (++mIdx >= mLen) { musicStop(); return; }
+  musicNoteOn();
 }
 
 // ============================================================
@@ -1628,8 +1691,6 @@ uint16_t gPipeCol[GM_PIPES];
 bool gScored[GM_PIPES];
 unsigned long gLastFrame = 0, gOverAt = 0;
 
-bool gameActive() { return currentApp == APP_GAME && gState == G_PLAY; }
-
 int gRandGap() { return GM_TOP + 10 + (int)random(GM_BOT - GM_TOP - GM_GAP - 20); }
 void gNewPipe(int i, int x) {
   gPipeX[i] = x; gPipeGap[i] = gRandGap(); gScored[i] = false; gPipeCol[i] = GM_COLOURS[random(4)];
@@ -1702,7 +1763,7 @@ void gamePress() {
   }
 }
 void gameEnter() { drawTitle("Glide", COL_BUTTER); gReset(); }
-void gameHold() { openApp(APP_EXERCISE); }
+void gameHold() { openApp(APP_ARCADE); }
 void gameUpdate() {
   unsigned long now = millis();
   if (gState != G_PLAY || now - gLastFrame < GM_FRAME_MS) return;
@@ -1733,6 +1794,344 @@ void gameUpdate() {
   }
   gDrawBird();
   if (hit) gGameOver();
+}
+
+// ---------- Secret arcade: pick a game ----------
+// Opened by the secret hold on Exercise. Tap = next row, hold = play.
+int arcadeSel = 0;
+const int ARC_ROWS = 3;
+
+void arcadeRow(int i) {
+  const char* const NAMES[ARC_ROWS] = {"Glide", "Dash", "Back"};
+  int y = 30 + i * 17;
+  bool sel = i == arcadeSel;
+  drawRow(y, NAMES[i], sel);
+  char v[12] = "";
+  if (i == 0) snprintf(v, sizeof(v), "best %u", settings.gameBest);
+  else if (i == 1) snprintf(v, sizeof(v), "best %u%%", settings.dashBest);
+  if (v[0]) drawTextBg(118 - (int)strlen(v) * 6, y + 3, v, sel ? COL_BUTTER : COL_FAINT, 1, sel ? COL_CARD : COL_BG);
+}
+void arcadeAbout() {
+  const char* a; const char* b;
+  if (arcadeSel == 0)      { a = "Tap to flap through"; b = "the gaps"; }
+  else if (arcadeSel == 1) { a = "Tap to jump, hold"; b = "to keep jumping"; }
+  else                     { a = "Back to Exercise"; b = ""; }
+  tft.fillRect(0, 92, 128, 30, COL_BG);
+  drawCentered(96, a, COL_SUB, 1);
+  drawCentered(108, b, COL_SUB, 1);
+}
+void arcadeEnter() {
+  drawTitle("Arcade", COL_BUTTER);
+  for (int i = 0; i < ARC_ROWS; i++) arcadeRow(i);
+  arcadeAbout();
+  drawFooter("tap: next - hold: go");
+}
+void arcadeTap() {
+  int old = arcadeSel;
+  arcadeSel = (arcadeSel + 1) % ARC_ROWS;
+  arcadeRow(old); arcadeRow(arcadeSel);
+  arcadeAbout();
+}
+void arcadeHold() {
+  if (arcadeSel == 0) openApp(APP_GAME);
+  else if (arcadeSel == 1) openApp(APP_DASH);
+  else openApp(APP_EXERCISE);
+}
+
+// ---------- Hidden game 2: "Dash" ----------
+// An auto-runner. The cube slides right on its own; tap to jump over spikes
+// and onto blocks, keep holding to jump again the moment it lands. Touching a
+// spike, or a block's side or underside, crashes, and the run restarts by
+// itself. The buzzer plays an original chiptune in time with the level: one
+// 16th note = one block of scroll, so a bar of music is 16 blocks.
+// Physics is in 1/16 px integers, so the simulator and tools/dash_level.py
+// (which proves the level can be beaten) move exactly like the device.
+
+// Generated by tools/dash_level.py (sorted by x)
+const DashObj DASH_LEVEL[] = {
+  {16,0,DO_SPIKE,1,1}, {28,0,DO_SPIKE,1,1}, {36,0,DO_SPIKE,1,1}, {44,0,DO_SPIKE,1,1}, {52,0,DO_SPIKE,1,1}, {53,0,DO_SPIKE,1,1},
+  {60,0,DO_BLOCK,4,1}, {72,0,DO_SPIKE,1,1}, {80,0,DO_SPIKE,1,1}, {81,0,DO_SPIKE,1,1}, {88,0,DO_BLOCK,6,1}, {92,1,DO_SPIKE,1,1},
+  {102,0,DO_BLOCK,2,1}, {104,0,DO_BLOCK,2,2}, {106,0,DO_BLOCK,3,3}, {109,0,DO_SPIKE,1,1}, {110,0,DO_SPIKE,1,1}, {111,0,DO_SPIKE,1,1},
+  {112,0,DO_SPIKE,1,1}, {120,0,DO_SPIKE,1,1}, {124,0,DO_SPIKE,1,1}, {125,0,DO_SPIKE,1,1}, {132,0,DO_BLOCK,3,1}, {135,0,DO_SPIKE,1,1},
+  {136,0,DO_SPIKE,1,1}, {137,0,DO_BLOCK,3,1}, {146,0,DO_SPIKE,1,1}, {150,0,DO_SPIKE,1,1}, {151,0,DO_SPIKE,1,1}, {156,0,DO_SPIKE,1,1},
+  {164,0,DO_SPIKE,1,1}, {165,0,DO_SPIKE,1,1}, {172,0,DO_SPIKE,1,1}, {173,0,DO_SPIKE,1,1}, {174,0,DO_SPIKE,1,1}, {182,0,DO_SPIKE,1,1},
+  {186,0,DO_SPIKE,1,1}, {187,0,DO_SPIKE,1,1}, {194,0,DO_BLOCK,8,1}, {198,1,DO_SPIKE,1,1}, {202,0,DO_SPIKE,1,1}, {203,0,DO_SPIKE,1,1},
+  {212,0,DO_SPIKE,1,1}, {213,0,DO_SPIKE,1,1}, {214,0,DO_SPIKE,1,1}, {222,0,DO_SPIKE,1,1}, {226,0,DO_SPIKE,1,1}, {232,0,DO_BLOCK,2,1},
+  {234,0,DO_BLOCK,12,2}, {240,2,DO_SPIKE,1,1}, {246,0,DO_SPIKE,1,1}, {247,0,DO_SPIKE,1,1}, {248,0,DO_SPIKE,1,1}, {249,0,DO_SPIKE,1,1},
+  {256,0,DO_SPIKE,1,1}, {257,0,DO_SPIKE,1,1}, {258,0,DO_SPIKE,1,1}, {266,0,DO_BLOCK,2,1}, {268,0,DO_BLOCK,2,2}, {270,0,DO_BLOCK,4,3},
+  {274,0,DO_SPIKE,1,1}, {275,0,DO_SPIKE,1,1}, {276,0,DO_SPIKE,1,1}, {277,0,DO_SPIKE,1,1}, {284,0,DO_SPIKE,1,1}, {285,0,DO_SPIKE,1,1},
+  {294,0,DO_SPIKE,1,1}, {298,0,DO_SPIKE,1,1}, {299,0,DO_SPIKE,1,1}, {306,0,DO_SPIKE,1,1}, {307,0,DO_SPIKE,1,1}, {308,0,DO_SPIKE,1,1},
+  {316,0,DO_BLOCK,8,1}, {320,1,DO_SPIKE,1,1}, {324,0,DO_SPIKE,1,1}, {325,0,DO_SPIKE,1,1}, {334,0,DO_SPIKE,1,1}, {338,0,DO_SPIKE,1,1},
+  {342,0,DO_SPIKE,1,1}, {343,0,DO_SPIKE,1,1}, {344,0,DO_SPIKE,1,1}, {352,0,DO_BLOCK,2,1}, {354,0,DO_BLOCK,2,2}, {356,0,DO_BLOCK,4,3},
+  {360,0,DO_SPIKE,1,1}, {361,0,DO_SPIKE,1,1}, {362,0,DO_SPIKE,1,1}, {363,0,DO_SPIKE,1,1}, {370,0,DO_SPIKE,1,1}, {371,0,DO_SPIKE,1,1},
+  {378,0,DO_SPIKE,1,1}, {382,0,DO_SPIKE,1,1}, {383,0,DO_SPIKE,1,1}, {384,0,DO_SPIKE,1,1}, {392,0,DO_SPIKE,1,1}, {393,0,DO_SPIKE,1,1},
+  {400,0,DO_SPIKE,1,1}, {404,0,DO_SPIKE,1,1}, {408,0,DO_SPIKE,1,1}, {409,0,DO_SPIKE,1,1},
+};
+const int DASH_COUNT = sizeof(DASH_LEVEL) / sizeof(DASH_LEVEL[0]);
+
+// Generated by tools/dash_song.py: "Stand Up Stomp", 28 bars at 136 BPM
+const Note DASH_SONG[] = {
+  {69,2},{81,2},{69,2},{81,2},{69,2},{81,2},{69,2},{81,2},{65,2},{77,2},{65,2},{77,2},
+  {67,2},{79,2},{67,2},{79,2},{76,2},{81,2},{76,2},{72,2},{74,2},{76,2},{72,2},{69,2},
+  {77,3},{76,1},{72,2},{69,2},{72,4},{69,2},{72,2},{79,2},{76,2},{79,2},{84,2},{83,2},
+  {79,2},{76,2},{74,2},{74,4},{71,2},{74,2},{79,6},{0,2},{76,2},{81,2},{76,2},{72,2},
+  {74,2},{76,2},{72,2},{69,2},{77,2},{81,2},{84,4},{81,2},{77,2},{81,4},{83,2},{79,2},
+  {74,2},{79,2},{83,4},{86,4},{88,6},{86,2},{84,2},{83,2},{81,4},{81,1},{81,1},{84,2},
+  {81,2},{77,2},{81,1},{81,1},{84,2},{86,2},{84,2},{83,1},{83,1},{86,2},{83,2},{79,2},
+  {83,1},{83,1},{86,2},{88,2},{86,2},{79,2},{76,2},{83,2},{79,2},{88,4},{86,2},{83,2},
+  {84,2},{83,2},{81,2},{76,2},{81,8},{81,1},{81,1},{84,2},{81,2},{77,2},{81,1},{81,1},
+  {84,2},{86,2},{84,2},{83,1},{83,1},{86,2},{83,2},{79,2},{83,1},{83,1},{86,2},{88,2},
+  {86,2},{79,2},{83,2},{88,2},{91,2},{88,2},{86,2},{83,2},{80,2},{81,4},{76,2},{81,2},
+  {84,2},{88,2},{93,4},{76,2},{81,2},{76,2},{72,2},{74,2},{76,2},{72,2},{69,2},{77,3},
+  {76,1},{72,2},{69,2},{72,4},{69,2},{72,2},{79,2},{76,2},{79,2},{84,2},{83,2},{79,2},
+  {76,2},{74,2},{74,4},{71,2},{74,2},{79,6},{0,2},{76,2},{81,2},{76,2},{72,2},{74,2},
+  {76,2},{72,2},{69,2},{77,2},{81,2},{84,4},{81,2},{77,2},{81,4},{83,2},{79,2},{74,2},
+  {79,2},{83,4},{86,4},{88,6},{86,2},{84,2},{83,2},{81,4},{81,4},{76,4},{72,4},{69,4},
+  {81,8},{0,8},
+};
+const Note DASH_CRASH[] = {
+  {76,1},{72,1},{69,1},{64,3},
+};
+const Note DASH_WIN[] = {
+  {72,1},{76,1},{79,1},{84,2},{79,1},{84,6},
+};
+const int DASH_SONG_LEN  = sizeof(DASH_SONG) / sizeof(DASH_SONG[0]);
+const int DASH_CRASH_LEN = sizeof(DASH_CRASH) / sizeof(DASH_CRASH[0]);
+const int DASH_WIN_LEN   = sizeof(DASH_WIN) / sizeof(DASH_WIN[0]);
+
+const int DS_TOP = 34, DS_GROUND = 120;          // play area rows; the ground line is row DS_GROUND
+const int DS_CUBE_X = 24, DS_CUBE = 10, DS_BLOCK = 10, DS_SPEED = 3, DS_SUB = 16;
+const int DS_GRAV = 14, DS_JUMP = -112, DS_MAX_FALL = 160;   // 1/16 px per frame: ~28 px high, ~16 frames in the air
+const int DS_SNAP = 6;                            // land on a block from up to 6 px above its top
+const int DS_BUFFER = 3;                          // a tap up to 3 frames before landing still jumps
+const int DS_LEVEL_END = 440;                     // blocks
+const unsigned long DS_FRAME_MS = 33, DS_RESTART_MS = 1200;
+
+enum { D_READY, D_PLAY, D_OVER, D_WIN };
+int dState = D_READY, dAttempt = 0;
+int dCam = 0, dDrawnCam = 0;                      // px scrolled, and as last drawn
+int dY = 0, dVy = 0, dBuffer = 0;                 // cube top and speed, 1/16 px
+bool dOnGround = true, dHoldFromPlay = false;
+int dDrawnY = -1, dFirst = 0, dBarPx = 0, dPctShown = -1;
+unsigned long dLastFrame = 0, dOverAt = 0;
+
+int dObjX(int i, int cam) { return DS_CUBE_X + DASH_LEVEL[i].x * DS_BLOCK - cam; }
+int dPct() { long p = (long)dCam * 100 / (DS_LEVEL_END * DS_BLOCK); return p > 100 ? 100 : (int)p; }
+
+void dFill(int x0, int x1, int y, int h, uint16_t c) {
+  if (x0 < 0) x0 = 0;
+  if (x1 > 128) x1 = 128;
+  if (x1 > x0) tft.fillRect(x0, y, x1 - x0, h, c);
+}
+// One band [l, r) of an object (columns from its left edge, rows y..y+h-1)
+// moving from screen x ox to nx: draw only the columns it now covers and erase
+// only the ones it left, so nothing flickers. full = redraw the whole band.
+void dBand(int ox, int nx, int l, int r, int y, int h, uint16_t c, bool full) {
+  dFill(max(nx + r, ox + l), ox + r, y, h, COL_BG);
+  if (full) dFill(nx + l, nx + r, y, h, c);
+  else dFill(nx + l, min(ox + l, nx + r), y, h, c);
+}
+// Blocks: a light top edge over a darker body. Spikes: 5 bands of 2 rows,
+// widest at the bottom.
+void dDrawObj(int i, int ox, int nx, bool full) {
+  const DashObj& o = DASH_LEVEL[i];
+  int top = DS_GROUND - (o.y + o.h) * DS_BLOCK;
+  if (o.type == DO_BLOCK) {
+    int w = o.w * DS_BLOCK, h = o.h * DS_BLOCK;
+    dBand(ox, nx, 0, w, top, 2, COL_SKY, full);
+    dBand(ox, nx, 0, w, top + 2, h - 2, COL_SKY_DIM, full);
+  } else {
+    for (int k = 0; k < 5; k++) dBand(ox, nx, 4 - k, 6 + k, top + 2 * k, 2, COL_CORAL, full);
+  }
+}
+// Ground ticks every 16 px give a sense of speed
+void dTicks(int cam, uint16_t c) {
+  for (int x = -(cam % 16); x < 128; x += 16) dFill(x, x + 3, DS_GROUND + 5, 2, c);
+}
+
+// Erases only the strip of the old cube that the new one won't cover
+void dEraseCube(int y) {
+  if (dDrawnY < 0 || y == dDrawnY) return;
+  int dy = y - dDrawnY;
+  if (dy >= DS_CUBE || -dy >= DS_CUBE) tft.fillRect(DS_CUBE_X, dDrawnY, DS_CUBE, DS_CUBE, COL_BG);
+  else if (dy > 0) tft.fillRect(DS_CUBE_X, dDrawnY, DS_CUBE, dy, COL_BG);
+  else tft.fillRect(DS_CUBE_X, y + DS_CUBE, DS_CUBE, -dy, COL_BG);
+}
+void dPaintCube(int y, uint16_t c) {
+  tft.fillRect(DS_CUBE_X, y, DS_CUBE, DS_CUBE, c);
+  tft.fillRect(DS_CUBE_X + 3, y + 3, 4, 4, COL_BG);
+  dDrawnY = y;
+}
+void dDrawCube(uint16_t c) { int y = dY / DS_SUB; dEraseCube(y); dPaintCube(y, c); }
+
+// Brings the screen up to date with dCam and dY
+void dRender() {
+  int dx = dCam - dDrawnCam;
+  int oldY = dDrawnY, y = dY / DS_SUB;
+  dEraseCube(y);                                    // first, so objects behind it can be repainted
+  if (dx > 0) {
+    dTicks(dDrawnCam, COL_CARD);
+    for (int i = dFirst; i < DASH_COUNT; i++) {
+      int ox = dObjX(i, dDrawnCam), nx = ox - dx;
+      if (nx >= 128) break;                         // sorted by x: the rest are off to the right
+      int w = DASH_LEVEL[i].w * DS_BLOCK;
+      if (ox + w <= 0) { if (i == dFirst) dFirst++; continue; }
+      // Where the cube was drawn over this object, repaint all of it
+      int top = DS_GROUND - (DASH_LEVEL[i].y + DASH_LEVEL[i].h) * DS_BLOCK;
+      int bot = DS_GROUND - DASH_LEVEL[i].y * DS_BLOCK;
+      bool underCube = oldY >= 0 && ox < DS_CUBE_X + DS_CUBE && ox + w > DS_CUBE_X &&
+                       oldY < bot && oldY + DS_CUBE > top;
+      dDrawObj(i, ox, nx, underCube);
+    }
+    dTicks(dCam, COL_FAINT);
+    dDrawnCam = dCam;
+  }
+  dPaintCube(y, COL_BUTTER);
+  int px = (long)dCam * 120 / (DS_LEVEL_END * DS_BLOCK);
+  if (px > 120) px = 120;
+  if (px > dBarPx) { tft.fillRect(4 + dBarPx, 30, px - dBarPx, 2, COL_BUTTER); dBarPx = px; }
+  int pct = dPct();
+  if (pct != dPctShown) {
+    char s[8];
+    snprintf(s, sizeof(s), "%3d%%", pct);
+    drawRight(122, 19, s, COL_FG, 1);
+    dPctShown = pct;
+  }
+}
+
+// One 33 ms frame of physics. Returns false if the cube crashed.
+bool dStep() {
+  dCam += DS_SPEED;
+  if (dOnGround && (touchDown || dBuffer > 0)) { dVy = DS_JUMP; dBuffer = 0; }
+  if (dBuffer > 0) dBuffer--;
+  int py = dY;
+  dVy += DS_GRAV;
+  if (dVy > DS_MAX_FALL) dVy = DS_MAX_FALL;
+  dY += dVy;
+  dOnGround = false;
+  const int cubeH = DS_CUBE * DS_SUB;
+  if (dY + cubeH >= DS_GROUND * DS_SUB) { dY = DS_GROUND * DS_SUB - cubeH; dVy = 0; dOnGround = true; }
+
+  // Blocks: land on top, crash into a side or the underside
+  for (int i = dFirst; i < DASH_COUNT; i++) {
+    int sx = dObjX(i, dCam);
+    if (sx >= DS_CUBE_X + DS_CUBE) break;
+    const DashObj& o = DASH_LEVEL[i];
+    if (o.type != DO_BLOCK || sx + o.w * DS_BLOCK <= DS_CUBE_X) continue;
+    int top = (DS_GROUND - (o.y + o.h) * DS_BLOCK) * DS_SUB;
+    int bot = (DS_GROUND - o.y * DS_BLOCK) * DS_SUB;
+    if (dY + cubeH <= top || dY >= bot) continue;
+    if (dVy >= 0 && py + cubeH - top <= DS_SNAP * DS_SUB) { dY = top - cubeH; dVy = 0; dOnGround = true; }
+    else return false;
+  }
+  // Spikes: a forgiving hitbox, the middle of the triangle
+  for (int i = dFirst; i < DASH_COUNT; i++) {
+    int sx = dObjX(i, dCam);
+    if (sx >= DS_CUBE_X + DS_CUBE) break;
+    const DashObj& o = DASH_LEVEL[i];
+    if (o.type != DO_SPIKE || sx + 7 <= DS_CUBE_X || sx + 3 >= DS_CUBE_X + DS_CUBE) continue;
+    int top = DS_GROUND - (o.y + 1) * DS_BLOCK;
+    if (dY + cubeH <= (top + 4) * DS_SUB || dY >= (top + 10) * DS_SUB) continue;
+    return false;
+  }
+  return true;
+}
+
+void dDrawFooter() {
+  char s[24];
+  if (dState == D_READY) snprintf(s, sizeof(s), "best %u%% - hold exit", settings.dashBest);
+  else if (dState == D_PLAY) snprintf(s, sizeof(s), "attempt %d", dAttempt);
+  else snprintf(s, sizeof(s), "tap retry - hold exit");
+  drawFooter(s);
+}
+// Fresh scene at the start of the level
+void dReset() {
+  tft.fillRect(0, 28, 128, DS_GROUND - 28, COL_BG);
+  tft.fillRect(4, 30, 120, 2, COL_CARD);           // progress track
+  tft.drawFastHLine(0, DS_GROUND, 128, COL_FAINT);
+  tft.fillRect(0, DS_GROUND + 1, 128, 143 - DS_GROUND, COL_CARD);
+  dCam = 0; dDrawnCam = 0; dFirst = 0; dBarPx = 0; dPctShown = -1;
+  dY = (DS_GROUND - DS_CUBE) * DS_SUB; dVy = 0; dOnGround = true; dBuffer = 0; dDrawnY = -1;
+  for (int i = 0; i < DASH_COUNT && dObjX(i, 0) < 128; i++) dDrawObj(i, dObjX(i, 0), dObjX(i, 0), true);
+  dTicks(0, COL_FAINT);
+  dRender();
+}
+void dStart() {
+  dAttempt++;
+  dReset();
+  dState = D_PLAY;
+  dLastFrame = millis();
+  musicStart(DASH_SONG, DASH_SONG_LEN);
+  dDrawFooter();
+}
+void dCard(const char* big, uint16_t bigCol, const char* small, uint16_t smallCol) {
+  tft.fillRoundRect(14, 50, 100, 42, 8, COL_CARD);
+  drawTextBg((128 - (int)strlen(big) * 12) / 2, 56, big, bigCol, 2, COL_CARD);
+  drawTextBg((128 - (int)strlen(small) * 6) / 2, 78, small, smallCol, 1, COL_CARD);
+}
+void dCrash() {
+  dState = D_OVER; dOverAt = millis();
+  musicStart(DASH_CRASH, DASH_CRASH_LEN);
+  dDrawCube(COL_CORAL);
+  int pct = dPct();
+  bool best = pct > (int)settings.dashBest;
+  if (best) { settings.dashBest = pct; saveSettings(); }
+  char big[8], small[20];
+  snprintf(big, sizeof(big), "%d%%", pct);
+  if (best) snprintf(small, sizeof(small), "new best");
+  else snprintf(small, sizeof(small), "attempt %d", dAttempt);
+  dCard(big, best ? COL_BUTTER : COL_FG, small, best ? COL_BUTTER : COL_SUB);
+  dDrawFooter();
+}
+void dWin() {
+  dState = D_WIN; dOverAt = millis();
+  musicStart(DASH_WIN, DASH_WIN_LEN);
+  if (settings.dashBest < 100) { settings.dashBest = 100; saveSettings(); }
+  char small[20];
+  snprintf(small, sizeof(small), "in %d attempt%s", dAttempt, dAttempt == 1 ? "" : "s");
+  dCard("100%", COL_BUTTER, small, COL_BUTTER);
+  drawFooter("tap again - hold exit");
+}
+
+// While running, the finger landing jumps at once. Otherwise taps and holds
+// work as usual, on release: tap = start or retry, hold = exit.
+void dashPress() {
+  dHoldFromPlay = dState == D_PLAY;      // holding to jump never exits the game
+  if (dHoldFromPlay) dBuffer = DS_BUFFER;
+}
+void dashTap() {
+  if (dHoldFromPlay) return;             // a jump that ended after a crash
+  unsigned long now = millis();
+  if (dState == D_READY) dStart();
+  else if (dState == D_OVER && now - dOverAt >= 300) dStart();
+  else if (dState == D_WIN && now - dOverAt >= 800) { dAttempt = 0; dStart(); }
+}
+void dashEnter() {
+  drawTitle("Dash", COL_BUTTER);
+  dState = D_READY; dAttempt = 0;
+  dReset();
+  drawCentered(64, "tap to start", COL_SUB, 1);
+  dDrawFooter();
+}
+void dashHold() { if (!dHoldFromPlay) openApp(APP_ARCADE); }
+bool dashBusy() { return dState == D_PLAY; }
+void dashUpdate() {
+  unsigned long now = millis();
+  if (dState == D_OVER) { if (!touchDown && now - dOverAt >= DS_RESTART_MS) dStart(); return; }   // not mid-hold-to-exit
+  if (dState != D_PLAY) return;
+  bool moved = false;
+  for (int n = 0; n < 4 && now - dLastFrame >= DS_FRAME_MS; n++) {   // catch up, so the level keeps time with the music
+    dLastFrame += DS_FRAME_MS;
+    moved = true;
+    if (!dStep()) { dRender(); dCrash(); return; }
+    if (dCam >= DS_LEVEL_END * DS_BLOCK) { dRender(); dWin(); return; }
+  }
+  if (now - dLastFrame >= 4 * DS_FRAME_MS) dLastFrame = now;          // far behind: don't race
+  if (moved) dRender();
+}
+
+bool gameActive() {
+  return (currentApp == APP_GAME && gState == G_PLAY) || (currentApp == APP_DASH && dState == D_PLAY);
 }
 
 // ---------- Boot: new day, or hold to continue the previous one ----------
@@ -1825,9 +2224,12 @@ const App apps[APP_COUNT] = {
   {bootEnter,     bootUpdate,     bootNewDay,    bootContinue,     alwaysBusy},  // APP_BOOT
   {setClockEnter, noUpdate,       setClockTap,   setClockHold,     notBusy},     // APP_SETCLOCK
   {gameEnter,     gameUpdate,     noTap,         gameHold,         notBusy},     // APP_GAME
+  {arcadeEnter,   noUpdate,       arcadeTap,     arcadeHold,       notBusy},     // APP_ARCADE
+  {dashEnter,     dashUpdate,     dashTap,       dashHold,         dashBusy},    // APP_DASH
 };
 
 void openApp(int id) {
+  musicStop();                                // only the Dash page plays music
   currentApp = id;
   lastInput = millis();
   footerSaved[0] = 0; footerDots = false;     // the new page sets its own footer         // a screen opened by the program restarts the idle timer
@@ -1864,13 +2266,13 @@ unsigned long longHoldMs() {
   return 0;
 }
 void onLongHold() {
-  if (currentApp == APP_EXERCISE) openApp(APP_GAME);
+  if (currentApp == APP_EXERCISE) openApp(APP_ARCADE);
   else if (currentApp == APP_SETCLOCK) setClockUndo();
 }
 
 // What letting go will do, shown in the footer while holding
 const char* holdName(bool longHold) {
-  if (longHold) return currentApp == APP_SETCLOCK ? "-1 (undo)" : "?";    // the game stays a secret
+  if (longHold) return currentApp == APP_SETCLOCK ? "-1 (undo)" : "?";    // the arcade stays a secret
   switch (currentApp) {
     case APP_GLANCE: case APP_PATTERN: case APP_WEEK: case APP_TRENDS: return "Menu";
     case APP_EXERCISE: return "Start test";
@@ -1879,6 +2281,8 @@ const char* holdName(bool longHold) {
     case APP_CHECK:    return "back";
     case APP_BOOT:     return "continue day";
     case APP_GAME:     return "exit";
+    case APP_ARCADE:   return arcadeSel == ARC_ROWS - 1 ? "back" : "play";
+    case APP_DASH:     return "exit";
     case APP_SETCLOCK:
       if (!rtcFound) return "back";
       if (scField < SC_ACTION) return "next field";
@@ -1906,11 +2310,13 @@ void serviceTouch() {
   if (touched && !touchDown) {                      // finger landed
     touchDown = true; touchCancelled = false; touchStart = now; longShown = false;
     if (currentApp == APP_GAME) { lastInput = now; gamePress(); }
+    else if (currentApp == APP_DASH) { lastInput = now; dashPress(); }
   } else if (touched && touchDown && !touchCancelled) {
     unsigned long held = now - touchStart;
     if (held >= RESTING_MS) { touchCancelled = true; clearHoldBar(); clearHoldLabel(); return; }
+    if (currentApp == APP_DASH && dHoldFromPlay) return;   // holding = jumping: no bar or label
     bool lockedHere = locked && currentApp == APP_GLANCE;
-    unsigned long barDelay = currentApp == APP_GAME ? GAME_BAR_DELAY_MS : HOLD_BAR_DELAY_MS;
+    unsigned long barDelay = currentApp == APP_GAME || currentApp == APP_DASH ? GAME_BAR_DELAY_MS : HOLD_BAR_DELAY_MS;
     if (held >= barDelay) drawHoldBar(held, lockedHere && held < LOCKED_TAP_MS ? COL_FAINT : COL_SKY);
     unsigned long lh = longHoldMs();
     if (lh && held >= lh && !longShown) {           // the bar turns butter
@@ -1972,6 +2378,17 @@ void updateLcd() {
     lcdColor(185, 160, 255);
     snprintf(a, sizeof(a), "GLIDE  SCORE %d", gScore);
     snprintf(b, sizeof(b), "BEST %u", settings.gameBest);
+  } else if (currentApp == APP_ARCADE) {
+    lcdColor(185, 160, 255);
+    snprintf(a, sizeof(a), "SECRET ARCADE");
+    snprintf(b, sizeof(b), "TAP NEXT HOLD GO");
+  } else if (currentApp == APP_DASH) {
+    lcdColor(255, 230, 140);
+    if (dState == D_WIN) { snprintf(a, sizeof(a), "LEVEL COMPLETE!"); snprintf(b, sizeof(b), "TRIES %d", dAttempt); }
+    else {
+      snprintf(a, sizeof(a), "DASH  %d%%", dPct());
+      snprintf(b, sizeof(b), "TRY %d  BEST %u%%", dAttempt, settings.dashBest);
+    }
   } else if (testActive()) {
     lcdColor(185, 160, 255);
     if (testState == T_RUNNING) {
@@ -2100,6 +2517,7 @@ void loop() {
   serviceClock();
   serviceSerialClock();
   serviceBuzzer();
+  serviceMusic();
   serviceTft();
 
   if (now - lastLcdUpdate >= 250) { lastLcdUpdate = now; updateLcd(); }
